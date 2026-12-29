@@ -1,0 +1,185 @@
+import sqlite3
+
+from pathlib import Path
+from contextlib import closing
+
+# Database file location
+DB_PATH = Path(__file__).resolve().with_name("hustletrack.db")
+
+# Establish databse connection
+def get_connection():
+    connection = sqlite3.connect(DB_PATH)
+    connection.execute("PRAGMA foreign_keys = ON")
+    return connection
+
+
+# Initialize database
+def initialize_database():
+    with closing(get_connection()) as connection:
+        connection.executescript("""
+          BEGIN;
+          
+            -- Member and Business profiles
+            CREATE TABLE IF NOT EXISTS members (
+                member_id TEXT PRIMARY KEY NOT NULL,
+                display_name TEXT NOT NULL,
+                business_name TEXT NOT NULL
+                    CHECK (length(trim(business_name)) > 0),
+                business_description TEXT NOT NULL
+                    CHECK (length(trim(business_description)) > 0),
+                joined_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                is_active INTEGER NOT NULL DEFAULT 1
+                    CHECK (is_active IN (0, 1))
+            );
+            
+            -- Overall Campaign dates
+            CREATE TABLE IF NOT EXISTS campaigns (
+                campaign_id INTEGER PRIMARY KEY,
+                campaign_name TEXT NOT NULL,
+                start_date TEXT NOT NULL,
+                end_date TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                
+                CHECK (end_dates >= start_date)
+            );
+            
+            -- Session with a campaign
+            CREATE TABLE IF NOT EXISTS sessions (
+                session_id INTEGER PRIMARY KEy,
+                campaign_id INTEGER NOT NULL,
+                session_name TEXT NOT NULL,
+                session_start TEXT NOT NULL,
+                session_end TEXT NOT NULL,
+                checkin_frequency TEXT NOT NULL
+                    CHECK (checkin_frequency IN ('weekly, 'monthly', 'yearly')),
+                checkin_day TEXT NOT NULL,
+                checkin_time TEXT NOT NULL,
+                is_locked INTEGER NOT NULL DEFAULT 0
+                    CHECK (is_locked IN (0, 1)),
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                
+                FOREIGN KEY (campaign_id)
+                    REFERENCES campaigns(campaigns_id),
+                    
+                CHECK (session_end >= session_start)
+            );
+            
+            -- Shared financial goal per session (stored in cents)
+            CREATE TABLE IF NOT EXISTS goals (
+                goal_id INTEGER PRIMARY KEY,
+                session_id INTEGER NOT NULL UNIQUE,
+                goal_frequency TEXT NOT NULL
+                    CHECK (goal_frequency IN ('weekly', 'monthly', 'yearly')),
+                goal_amount INTEGER NOT NULL
+                    CHECK (typeof(goal_amount) = 'integer' AND goal_amount > 0),
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                
+                FOREIGN KEY (session_id)
+                    REFERENCES sessions(session_id),
+
+            );
+            
+            -- Individual weekly earnings (stored in cents)
+            CREATE TABLE IF NOT EXISTS earnings (
+                earnings_id INTEGER PRIMARY KEY,
+                member_id TEXT NOT NULL,
+                goal_id INTEGER NOT NULL,
+                week_start TEXT NOT NULL,
+                week_ending TEXT NOT NULL,
+                earnings_amount INTEGER NOT NULL
+                    CHECK (typeof(earnings_amount) = 'integer'),
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                
+                FOREIGN KEY (member_id)
+                    REFERENCES members(member_id),
+                
+                FOREIGN KEY (goal_id)
+                    REFERENCES goals(goal_id),
+                    
+                CHECK (week_ending >= week_start),
+                
+                UNIQUE (member_id, week_ending)
+            );
+            
+            -- Required member objective for a completed check-in
+            CREATE TABLE IF NOT EXISTS objective (
+                objective_id INTEGER PRIMARY KEY,
+                earnings_id INTEGER NOT NULL UNIQUE,
+                prompt_type TEXT NOT NULL
+                    CHECK (length(trim(prompt_text)) > o),
+                objective_text TEXT NOT NULL
+                    CHECK (length(trim(objective_text)) > 0),
+                objective_status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (objective_status IN ('pending', 'in_progress', 'completed', 'not_completed', 'not_applicable')),
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CUREENT_TIMESTAMP,
+                
+                FOREIGN KEY (earnings_id)
+                    REFERENCES earning(earnings_id),
+                
+                CHECK (
+                    (upper(trim(objective_text)) = 'N/A'
+                        AND objective_status = 'not_applicable')
+                    OR
+                    (upper(trim(objective_text)) <> 'N/A'
+                        AND objective_status <> 'not_applicable')
+                )
+            );
+            
+            -- Application settings for the Discord server
+            CREATE TABLE IF NOT EXISTS settings (
+                guild_id TEXT PRIMARY KEY NOT NULL,
+                timezone TEXT NOT NULL DEFAULT 'America/Chicago',
+                reminders_enabled INTEGER NOT NULL DEFAULT 1
+                    CHECK (reminder_enabled IN (0, 1)),
+                reminder_delay_hours INTEGER NOT NULL DEFAULT 24
+                    CHECK (reminder_delay_hours >= 0)
+            );
+            
+            -- Prevent moving, rescheduling, or unlocking a confirmed session.
+            CREATE TRIGGER IF NOT EXISTS protect_locked_session
+            BEFORE UPDATE ON sessions
+            WHEN OLD.is_locked = 1 AND (
+                NEW.campaign_id <> OLD.campaign_id
+                OR NEW.session_start <> OLD.session_start
+                OR NEW.session_end <> OLD.session_end
+                OR NEW.checkin_frequency <> OLD.checkin_frequency
+                OR NEW.checkin_day <> OLD.checkin_day
+                OR NEW.checkin_time <> OLD.checkin_time
+                OR NEW.is_locked <> 1
+            )
+            
+            BEGIN
+                SELECT RAISE(ABORT, 'Session schedule is locked');
+            END;
+            
+            COMMIT;
+        """)
+        
+        connection.commit()
+    print("Database initialized successfully.")
+    
+def verify_database():
+    with closing(get_connection()) as connection:
+        tables = connection.excute("""
+            SELECT name
+            FROM sqlite_master
+            WHERE type = 'table'
+                AND name NOT LIKE 'sqlite_%'
+            ORDER BY name
+        """).fetchall()
+    
+    print(f"Tables found: {len(tables)}")
+    
+    for table in tables:
+        print(f" - {table[0]}")
+    
+
+# Test database
+if __name__ == "__main__":
+    initialize_database()
+    verify_database()
