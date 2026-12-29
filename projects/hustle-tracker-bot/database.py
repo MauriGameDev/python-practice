@@ -6,7 +6,7 @@ from contextlib import closing
 # Database file location
 DB_PATH = Path(__file__).resolve().with_name("hustletrack.db")
 
-# Establish databse connection
+# Establish database connection
 def get_connection():
     connection = sqlite3.connect(DB_PATH)
     connection.execute("PRAGMA foreign_keys = ON")
@@ -41,18 +41,18 @@ def initialize_database():
                 created_by TEXT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 
-                CHECK (end_dates >= start_date)
+                CHECK (end_date >= start_date)
             );
             
             -- Session with a campaign
             CREATE TABLE IF NOT EXISTS sessions (
-                session_id INTEGER PRIMARY KEy,
+                session_id INTEGER PRIMARY KEY,
                 campaign_id INTEGER NOT NULL,
                 session_name TEXT NOT NULL,
                 session_start TEXT NOT NULL,
                 session_end TEXT NOT NULL,
                 checkin_frequency TEXT NOT NULL
-                    CHECK (checkin_frequency IN ('weekly, 'monthly', 'yearly')),
+                    CHECK (checkin_frequency IN ('weekly', 'monthly', 'yearly')),
                 checkin_day TEXT NOT NULL,
                 checkin_time TEXT NOT NULL,
                 is_locked INTEGER NOT NULL DEFAULT 0
@@ -61,7 +61,7 @@ def initialize_database():
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 
                 FOREIGN KEY (campaign_id)
-                    REFERENCES campaigns(campaigns_id),
+                    REFERENCES campaigns(campaign_id),
                     
                 CHECK (session_end >= session_start)
             );
@@ -78,7 +78,7 @@ def initialize_database():
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 
                 FOREIGN KEY (session_id)
-                    REFERENCES sessions(session_id),
+                    REFERENCES sessions(session_id)
 
             );
             
@@ -106,20 +106,22 @@ def initialize_database():
             );
             
             -- Required member objective for a completed check-in
-            CREATE TABLE IF NOT EXISTS objective (
+            CREATE TABLE IF NOT EXISTS objectives (
                 objective_id INTEGER PRIMARY KEY,
                 earnings_id INTEGER NOT NULL UNIQUE,
                 prompt_type TEXT NOT NULL
-                    CHECK (length(trim(prompt_text)) > o),
+                    CHECK (prompt_type IN ('meet_goal', 'next_level')),
+                prompt_text TEXT NOT NULL
+                    CHECK (length(trim(prompt_text)) > 0),
                 objective_text TEXT NOT NULL
                     CHECK (length(trim(objective_text)) > 0),
                 objective_status TEXT NOT NULL DEFAULT 'pending'
                     CHECK (objective_status IN ('pending', 'in_progress', 'completed', 'not_completed', 'not_applicable')),
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                updated_at TEXT NOT NULL DEFAULT CUREENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 
                 FOREIGN KEY (earnings_id)
-                    REFERENCES earning(earnings_id),
+                    REFERENCES earnings(earnings_id),
                 
                 CHECK (
                     (upper(trim(objective_text)) = 'N/A'
@@ -135,49 +137,75 @@ def initialize_database():
                 guild_id TEXT PRIMARY KEY NOT NULL,
                 timezone TEXT NOT NULL DEFAULT 'America/Chicago',
                 reminders_enabled INTEGER NOT NULL DEFAULT 1
-                    CHECK (reminder_enabled IN (0, 1)),
+                    CHECK (reminders_enabled IN (0, 1)),
                 reminder_delay_hours INTEGER NOT NULL DEFAULT 24
                     CHECK (reminder_delay_hours >= 0)
             );
             
-            -- Prevent moving, rescheduling, or unlocking a confirmed session.
+            -- Prevent modifying or unlocking a confirmed session.
             CREATE TRIGGER IF NOT EXISTS protect_locked_session
             BEFORE UPDATE ON sessions
             WHEN OLD.is_locked = 1 AND (
-                NEW.campaign_id <> OLD.campaign_id
+                NEW.session_id <> OLD.session_id
+                OR NEW.campaign_id <> OLD.campaign_id
+                OR NEW.session_name <> OLD.session_name
                 OR NEW.session_start <> OLD.session_start
                 OR NEW.session_end <> OLD.session_end
                 OR NEW.checkin_frequency <> OLD.checkin_frequency
                 OR NEW.checkin_day <> OLD.checkin_day
                 OR NEW.checkin_time <> OLD.checkin_time
+                OR NEW.created_by <> OLD.created_by
+                OR NEW.created_at <> OLD.created_at
                 OR NEW.is_locked <> 1
             )
-            
             BEGIN
-                SELECT RAISE(ABORT, 'Session schedule is locked');
+                SELECT RAISE(ABORT, 'Session configuration is locked');
+            END;
+            
+            --prevent deleting a locked session
+            CREATE TRIGGER IF NOT EXISTS protect_locked_session_delete
+            BEFORE DELETE ON sessions
+            WHEN OLD.is_locked = 1
+            BEGIN
+                SELECT RAISE(ABORT, 'Cannot delete a locked session');
             END;
             
             COMMIT;
         """)
         
-        connection.commit()
+        
     print("Database initialized successfully.")
     
 def verify_database():
     with closing(get_connection()) as connection:
-        tables = connection.excute("""
+        #Retrieve database tables
+        tables = connection.execute("""
             SELECT name
             FROM sqlite_master
             WHERE type = 'table'
                 AND name NOT LIKE 'sqlite_%'
             ORDER BY name
         """).fetchall()
+        
+        #Retrieve database Triggers
+        triggers = connection.execute("""
+            SELECT name
+            FROM sqlite_master
+            WHERE type = 'trigger'
+            ORDER BY name
+        """).fetchall()
     
-    print(f"Tables found: {len(tables)}")
+    #Display tables
+    print(f"\nTables found: {len(tables)}")
     
     for table in tables:
         print(f" - {table[0]}")
-    
+
+    #Display triggers
+    print(f"\nTriggers found: {len(triggers)}")   
+
+    for trigger in triggers:
+        print(f" - {trigger[0]}") 
 
 # Test database
 if __name__ == "__main__":
