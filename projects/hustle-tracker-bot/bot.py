@@ -1,6 +1,7 @@
 import os
 import discord
 
+from ui import create_checkin_embed, CheckinView
 from discord import app_commands
 from dotenv import load_dotenv
 
@@ -57,6 +58,30 @@ async def ping(interaction: discord.Interaction):
     await interaction.response.send_message(
         "HustleTrack is online and ready!"
     )
+    
+#Preview slash command
+@client.tree.command(
+    name="preview",
+    description="Preview the HustleTrack interface",
+    guild=GUILD
+)
+
+async def preview(interaction: discord.Interaction):
+    if interaction.channel_id != CHANNEL_ID:
+        await interaction.response.send_message(
+            f"Please use this command in <#{CHANNEL_ID}>.",
+            ephemeral=True
+        )
+        return
+    
+    embed = create_checkin_embed()
+    
+    await interaction.response.send_message(
+        embed=embed,
+        view=CheckinView(timeout=300),
+        ephemeral=True
+    )
+    
 
 #Start the Application
 if __name__ == "__main__":
