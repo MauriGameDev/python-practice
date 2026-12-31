@@ -1,9 +1,17 @@
 import os
 import discord
 
-from ui import create_checkin_embed, CheckinView
 from discord import app_commands
 from dotenv import load_dotenv
+from database import get_member
+
+from ui import(
+    create_checkin_embed,
+    CheckinView,
+    MemberManagementView,
+    BusinessProfileModal,
+    is_admin
+)
 
 #Load configuration
 load_dotenv()
@@ -81,7 +89,72 @@ async def preview(interaction: discord.Interaction):
         view=CheckinView(timeout=300),
         ephemeral=True
     )
+
+# Administrator campaign configuration
+@client.tree.command(
+    name="create-campaign",
+    description="Configure the HustleTrack campaign.",
+    guild=GUILD
+)
+async def create_campaign(interaction: discord.Interaction):
+
+    if interaction.channel_id != CHANNEL_ID:
+        await interaction.response.send_message(
+            f"Please use this command in <#{CHANNEL_ID}>.",
+            ephemeral=True
+        )
+        return
+
+    if not is_admin(interaction):
+        await interaction.response.send_message(
+            "You do not have administrator access.",
+            ephemeral=True
+        )
+        return
+
+    embed = discord.Embed(
+        title="Campaign Configuration",
+        description="Manage participating members.",
+        color=discord.Color.blue()
+    )
+
+    await interaction.response.send_message(
+        embed=embed,
+        view=MemberManagementView(timeout=300),
+        ephemeral=True
+    )
+
+#Member business profile configuration
+@client.tree.command(
+    name="add-business",
+    description="Add or update your business information.",
+    guild=GUILD
+)
+
+async def add_business(interaction: discord.Interaction):
+    #Validate channel
+    if interaction.channel_id != CHANNEL_ID:
+        await interaction.response.send_message(
+            f"Please use this command in <#{CHANNEL_ID}>.",
+            ephemeral=True
+        )
+        return
     
+    #Retrieve the requesting member
+    member = get_member(interaction.user.id)
+    
+    #Verify active membership
+    if member is None or member["is_active"] != 1:
+        await interaction.response.send_message(
+            "Please contact an administrator to enroll in HustleTrack.",
+            ephemeral=True
+        )
+        return
+    
+    #Display business profile form
+    await interaction.response.send_modal(
+        BusinessProfileModal(member)
+    )
 
 #Start the Application
 if __name__ == "__main__":

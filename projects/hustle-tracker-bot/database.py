@@ -90,7 +90,8 @@ def initialize_database():
                 week_start TEXT NOT NULL,
                 week_ending TEXT NOT NULL,
                 earnings_amount INTEGER NOT NULL
-                    CHECK (typeof(earnings_amount) = 'integer'),
+                    CHECK (typeof(earnings_amount) = 'integer'
+                        AND earnings_amount >= 0),
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 
@@ -194,7 +195,7 @@ def verify_database():
             WHERE type = 'trigger'
             ORDER BY name
         """).fetchall()
-    
+           
     #Display tables
     print(f"\nTables found: {len(tables)}")
     
@@ -206,6 +207,86 @@ def verify_database():
 
     for trigger in triggers:
         print(f" - {trigger[0]}") 
+        
+
+# Add or reactivate a member
+def add_member(member_id, display_name):
+    with closing(get_connection()) as connection, connection:
+        connection.execute("""
+            INSERT INTO members (
+                member_id,
+                display_name,
+                business_name,
+                business_description,
+                is_active
+            )
+            VALUES (?, ?, 'Pending', 'Pending', 1)
+            ON CONFLICT(member_id) DO UPDATE SET
+                display_name = excluded.display_name,
+                is_active = 1
+        """, (str(member_id), display_name))
+        
+# Deactivate a participating member
+def remove_member(member_id):
+    with closing(get_connection()) as connection, connection:
+        result = connection.execute("""
+            UPDATE members
+            SET is_active = 0
+            WHERE member_id = ? AND is_active = 1
+        """, (str(member_id),))
+        return result.rowcount > 0
+    
+#Retrieve an individual member
+def get_member(member_id):
+    with closing(get_connection()) as connection:
+        connection.row_factory = sqlite3.Row
+        
+        member = connection.execute("""
+            SELECT *
+            FROM members
+            WHERE member_id = ?
+        """, (str(member_id),)).fetchone()
+        
+        return dict(member) if member else None
+    
+#Retrieve all registered members
+def get_members():
+    with closing(get_connection()) as connection:
+        connection.row_factory = sqlite3.Row
+        
+        members = connection.execute("""
+           SELECT *
+           FROM members
+           ORDER BY display_name COLLATE NOCASE 
+        """).fetchall()
+        
+        return [dict(member) for member in members]
+    
+    
+#update a member's business profile
+def update_business(member_id, business_name, business_description):
+    
+    business_name = business_name.strip()
+    business_description = business_description.strip()
+    
+    if not business_name or not business_description:
+        raise ValueError("Business name and description are required.")
+    
+    with closing(get_connection()) as connection, connection:
+        result = connection.execute("""
+            UPDATE members
+            SET business_name = ?,
+                business_description = ?
+            WHERE member_id = ?
+                AND is_active = 1
+        """, (
+            business_name,
+            business_description,
+            str(member_id)
+        ))
+        
+        return result.rowcount > 0
+    
 
 # Test database
 if __name__ == "__main__":
