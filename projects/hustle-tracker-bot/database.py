@@ -145,6 +145,26 @@ def initialize_database():
                     CHECK (reminder_delay_hours >= 0)
             );
             
+            -- Track campaign announcements
+            CREATE TABLE IF NOT EXISTS announcements (
+            announcement_id INTEGER PRIMARY KEY,
+            campaign_id INTEGER NOT NULL,
+            session_id INTEGER NOT NULL,
+            announcement_type TEXT NOT NULL,
+            message_id TEXT,
+            sent_at TEXT,
+            status TEXT NOT NULL DEFAULT 'pending'
+            CHECK (status IN ('pending', 'sent')),
+
+            FOREIGN KEY (campaign_id)
+                REFERENCES campaigns(campaign_id),
+
+            FOREIGN KEY (session_id)
+                REFERENCES sessions(session_id),
+
+            UNIQUE (campaign_id, announcement_type)
+            );
+            
             -- Prevent modifying or unlocking a confirmed session.
             CREATE TRIGGER IF NOT EXISTS protect_locked_session
             BEFORE UPDATE ON sessions
@@ -163,6 +183,45 @@ def initialize_database():
             )
             BEGIN
                 SELECT RAISE(ABORT, 'Session configuration is locked');
+            END;
+            
+            -- Prevent adding a goal to a locked session
+            CREATE TRIGGER IF NOT EXISTS protect_locked_goal_insert
+            BEFORE INSERT ON goals
+            WHEN EXISTS (
+            SELECT 1
+            FROM sessions
+            WHERE session_id = NEW.session_id
+            AND is_locked = 1
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'Session goal is locked');
+            END;
+            
+            -- Prevent modifying a locked session goal
+            CREATE TRIGGER IF NOT EXISTS protect_locked_goal_update
+            BEFORE UPDATE ON goals
+            WHEN EXISTS (
+            SELECT 1
+            FROM sessions
+            WHERE session_id IN (OLD.session_id, NEW.session_id)
+            AND is_locked = 1
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'Session goal is locked');
+            END;
+            
+            -- Prevent deleting a locked session goal
+            CREATE TRIGGER IF NOT EXISTS protect_locked_goal_delete
+            BEFORE DELETE ON goals
+            WHEN EXISTS (
+            SELECT 1
+            FROM sessions
+            WHERE session_id = OLD.session_id
+            AND is_locked = 1
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'Session goal is locked');
             END;
             
             --prevent deleting a locked session
@@ -450,6 +509,393 @@ def get_campaigns():
         """).fetchall()
         
         return [dict(campaign) for campaign in campaigns]
+    
+# Create or modify a session and its goal
+def save_session(
+    campaign_id,
+    session_name,
+    session_start,
+    session_end,
+    checkin_day,
+    checkin_time,
+    goal_amount,
+    created_by,
+    session_id=None
+):
+
+    session_name = session_name.strip()
+    session_start = session_start.strip()
+    session_end = session_end.strip()
+    checkin_day = checkin_day.strip().capitalize()
+    checkin_time = checkin_time.strip()
+
+    # Validate session name
+    if not session_name:
+        raise ValueError("Session name is required.")
+
+    # Validate date format
+    try:
+        if (
+            date.fromisoformat(session_start).isoformat() != session_start
+            or date.fromisoformat(session_end).isoformat() != session_end
+        ):
+            raise ValueError
+
+    except ValueError:
+        raise ValueError(
+            "Enter dates in YYYY-MM-DD format."
+        ) from None
+
+    # Validate date range
+    if session_end < session_start:
+        raise ValueError(
+            "End date cannot be before start date."
+        )
+
+    # Validate weekly check-in day
+    if checkin_day not in (
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday"
+    ):
+        raise ValueError(
+            "Enter a valid day of the week."
+        )
+
+    # Validate check-in time
+    try:
+        if (
+            datetime.strptime(checkin_time, "%H:%M")
+            .strftime("%H:%M") != checkin_time
+        ):
+            raise ValueError
+
+    except ValueError:
+        raise ValueError(
+            "Enter time in 24-hour HH:MM format."
+        ) from None
+
+    # Validate goal amount in cents
+    if (
+        type(goal_amount) is not int
+        or not 0 < goal_amount <= 2**63 - 1
+    ):
+        raise ValueError(
+            "Goal must be a positive amount in whole cents."
+        )
+
+    with closing(get_connection()) as connection, connection:
+
+        connection.execute("BEGIN IMMEDIATE")
+        connection.row_factory = sqlite3.Row
+
+        today = campaign_today()
+
+        # Retrieve parent campaign
+        campaign = connection.execute("""
+            SELECT *
+            FROM campaigns
+            WHERE campaign_id = ?
+        """, (campaign_id,)).fetchone()
+
+        if campaign is None:
+            raise ValueError("Campaign not found.")
+
+        # Verify session is within campaign dates
+        if (
+            session_start < campaign["start_date"]
+            or session_end > campaign["end_date"]
+        ):
+            raise ValueError(
+                "Session must be within the campaign dates."
+            )
+
+        # Verify existing session is not locked
+        if session_id is not None:
+
+            existing = connection.execute("""
+                SELECT *
+                FROM sessions
+                WHERE session_id = ?
+            """, (session_id,)).fetchone()
+
+            if existing is None:
+                raise ValueError("Session not found.")
+
+            if (
+                existing["is_locked"] == 1
+                or existing["session_start"] <= today
+            ):
+                raise ValueError(
+                    "Session configuration is locked."
+                )
+
+            if existing["campaign_id"] != campaign_id:
+                raise ValueError(
+                    "Cannot move a session to another campaign."
+                )
+
+        # Prevent creating sessions in the past
+        if session_start < today:
+            raise ValueError(
+                "Session start date cannot be in the past."
+            )
+
+        # Prevent overlapping sessions
+        overlap = connection.execute("""
+            SELECT 1
+            FROM sessions
+            WHERE campaign_id = ?
+                AND session_start <= ?
+                AND session_end >= ?
+                AND (? IS NULL OR session_id <> ?)
+            LIMIT 1
+        """, (
+            campaign_id,
+            session_end,
+            session_start,
+            session_id,
+            session_id
+        )).fetchone()
+
+        if overlap:
+            raise ValueError(
+                "Session dates overlap an existing session."
+            )
+
+        # Create a new session
+        if session_id is None:
+
+            result = connection.execute("""
+                INSERT INTO sessions (
+                    campaign_id,
+                    session_name,
+                    session_start,
+                    session_end,
+                    checkin_frequency,
+                    checkin_day,
+                    checkin_time,
+                    created_by
+                )
+                VALUES (?, ?, ?, ?, 'weekly', ?, ?, ?)
+            """, (
+                campaign_id,
+                session_name,
+                session_start,
+                session_end,
+                checkin_day,
+                checkin_time,
+                str(created_by)
+            ))
+
+            session_id = result.lastrowid
+
+        # Modify an existing session
+        else:
+
+            connection.execute("""
+                UPDATE sessions
+                SET session_name = ?,
+                    session_start = ?,
+                    session_end = ?,
+                    checkin_frequency = 'weekly',
+                    checkin_day = ?,
+                    checkin_time = ?
+                WHERE session_id = ?
+            """, (
+                session_name,
+                session_start,
+                session_end,
+                checkin_day,
+                checkin_time,
+                session_id
+            ))
+
+        # Create or update the session goal
+        connection.execute("""
+            INSERT INTO goals (
+                session_id,
+                goal_frequency,
+                goal_amount,
+                created_by
+            )
+            VALUES (?, 'weekly', ?, ?)
+            ON CONFLICT(session_id) DO UPDATE SET
+                goal_frequency = excluded.goal_frequency,
+                goal_amount = excluded.goal_amount
+        """, (
+            session_id,
+            goal_amount,
+            str(created_by)
+        ))
+
+        # Lock sessions that have reached their start date
+        if session_start <= today:
+
+            connection.execute("""
+                UPDATE sessions
+                SET is_locked = 1
+                WHERE session_id = ?
+            """, (session_id,))
+
+        return session_id
+    
+# Lock configured sessions that have started
+def lock_started_sessions():
+
+    with closing(get_connection()) as connection, connection:
+
+        connection.execute("""
+            UPDATE sessions
+            SET is_locked = 1
+            WHERE is_locked = 0
+                AND session_start <= ?
+                AND EXISTS (
+                    SELECT 1
+                    FROM goals
+                    WHERE goals.session_id = sessions.session_id
+                )
+        """, (campaign_today(),))
+        
+# Retrieve sessions and their associated goals
+def get_sessions(campaign_id):
+
+    lock_started_sessions()
+
+    with closing(get_connection()) as connection:
+
+        connection.row_factory = sqlite3.Row
+
+        sessions = connection.execute("""
+            SELECT
+                sessions.*,
+                goals.goal_id,
+                goals.goal_frequency,
+                goals.goal_amount
+            FROM sessions
+            LEFT JOIN goals
+                ON sessions.session_id = goals.session_id
+            WHERE sessions.campaign_id = ?
+            ORDER BY sessions.session_start
+        """, (campaign_id,)).fetchall()
+
+        return [dict(session) for session in sessions]
+    
+# Retrieve active campaign, session and financial goal
+def get_active_campaign_details():
+
+    lock_started_sessions()
+
+    today = campaign_today()
+
+    with closing(get_connection()) as connection:
+
+        connection.row_factory = sqlite3.Row
+
+        result = connection.execute("""
+            SELECT
+                campaigns.campaign_id,
+                campaigns.campaign_name,
+                campaigns.start_date,
+                campaigns.end_date,
+
+                sessions.session_id,
+                sessions.session_name,
+                sessions.session_start,
+                sessions.session_end,
+                sessions.checkin_frequency,
+                sessions.checkin_day,
+                sessions.checkin_time,
+                sessions.is_locked,
+
+                goals.goal_id,
+                goals.goal_frequency,
+                goals.goal_amount
+
+            FROM campaigns
+
+            INNER JOIN sessions
+                ON campaigns.campaign_id = sessions.campaign_id
+
+            INNER JOIN goals
+                ON sessions.session_id = goals.session_id
+
+            WHERE ? BETWEEN campaigns.start_date
+                AND campaigns.end_date
+
+                AND ? BETWEEN sessions.session_start
+                AND sessions.session_end
+
+                AND sessions.is_locked = 1
+
+            LIMIT 1
+        """, (today, today)).fetchone()
+
+        return dict(result) if result else None
+    
+# Reserve an announcement to prevent duplicates
+def reserve_announcement(campaign_id, session_id):
+
+    with closing(get_connection()) as connection, connection:
+
+        result = connection.execute("""
+            INSERT INTO announcements (
+                campaign_id,
+                session_id,
+                announcement_type,
+                status
+            )
+            VALUES (?, ?, 'campaign_launch', 'pending')
+
+            ON CONFLICT(
+                campaign_id,
+                announcement_type
+            ) DO NOTHING
+
+        """, (
+            campaign_id,
+            session_id
+        ))
+
+        return result.rowcount > 0
+    
+# Record a successfully published announcement
+def mark_announcement_sent(campaign_id, message_id):
+
+    with closing(get_connection()) as connection, connection:
+
+        connection.execute("""
+            UPDATE announcements
+            SET message_id = ?,
+                sent_at = CURRENT_TIMESTAMP,
+                status = 'sent'
+
+            WHERE campaign_id = ?
+                AND announcement_type = 'campaign_launch'
+                AND status = 'pending'
+
+        """, (
+            str(message_id),
+            campaign_id
+        ))
+        
+# Release an announcement after a confirmed rejection
+def release_announcement(campaign_id):
+
+    with closing(get_connection()) as connection, connection:
+
+        connection.execute("""
+            DELETE FROM announcements
+
+            WHERE campaign_id = ?
+                AND announcement_type = 'campaign_launch'
+                AND status = 'pending'
+
+        """, (campaign_id,))
     
 
 # Test database

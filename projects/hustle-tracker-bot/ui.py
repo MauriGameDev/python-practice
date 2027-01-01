@@ -2,6 +2,7 @@ import discord
 import re
 
 from decimal import Decimal
+from datetime import datetime
 from database import (
     add_member,
     remove_member,
@@ -9,7 +10,9 @@ from database import (
     update_business,
     campaign_today,
     save_campaign,
-    get_campaigns
+    get_campaigns,
+    save_session,
+    get_sessions
 )
 
 
@@ -41,6 +44,129 @@ def create_checkin_embed():
 
     embed.set_footer(
         text="HustleTrack | UI Preview"
+    )
+
+    return embed
+
+# Create public campaign launch announcement
+def create_campaign_announcement(details):
+
+    # Convert stored cents to dollars
+    goal_amount = Decimal(details["goal_amount"]) / 100
+
+    # Format session start date
+    start_date = datetime.strptime(
+        details["session_start"],
+        "%Y-%m-%d"
+    )
+
+    # Format session end date
+    end_date = datetime.strptime(
+        details["session_end"],
+        "%Y-%m-%d"
+    )
+
+    # Format check-in time
+    checkin_time = datetime.strptime(
+        details["checkin_time"],
+        "%H:%M"
+    ).strftime("%I:%M %p").lstrip("0")
+
+    # Create campaign dashboard
+    embed = discord.Embed(
+        title=details["campaign_name"],
+        description=(
+            "🟢 **Active**\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            f'## {details["session_name"]} Session'
+        ),
+        color=discord.Color.green()
+    )
+
+    # Session dates
+    embed.add_field(
+        name="Start Date",
+        value=(
+            f"**{start_date:%B} "
+            f"{start_date.day}, {start_date.year}**"
+        ),
+        inline=True
+    )
+
+    embed.add_field(
+        name="End Date",
+        value=(
+            f"**{end_date:%B} "
+            f"{end_date.day}, {end_date.year}**"
+        ),
+        inline=True
+    )
+
+    # Empty field for column alignment
+    embed.add_field(
+        name="\u200b",
+        value="\u200b",
+        inline=True
+    )
+
+    # Check-in frequency
+    embed.add_field(
+        name="Check-in Frequency",
+        value=(
+            f'**{details["checkin_frequency"].capitalize()}**'
+        ),
+        inline=True
+    )
+
+    # Check-in day
+    embed.add_field(
+        name="Check-in Day",
+        value=f'**{details["checkin_day"]}**',
+        inline=True
+    )
+
+    # Empty field for column alignment
+    embed.add_field(
+        name="\u200b",
+        value="\u200b",
+        inline=True
+    )
+
+    # Check-in time
+    embed.add_field(
+        name="Check-in Time",
+        value=f"**{checkin_time} Central**",
+        inline=True
+    )
+
+    # Goal frequency
+    embed.add_field(
+        name="Goal Frequency",
+        value=(
+            f'**{details["goal_frequency"].capitalize()}**'
+        ),
+        inline=True
+    )
+
+    # Empty field for column alignment
+    embed.add_field(
+        name="\u200b",
+        value="\u200b",
+        inline=True
+    )
+
+    # Financial goal
+    embed.add_field(
+        name="━━━━━━━━━━━━━━━━━━━━━━",
+        value=(
+            "Financial Goal Per Member\n"
+            f"**💵${goal_amount:,.2f}**"
+        ),
+        inline=False
+    )
+
+    embed.set_footer(
+        text="HustleTrack"
     )
 
     return embed
@@ -643,6 +769,299 @@ class CampaignManagementView(AdminView):
         )
 
 
+# Session configuration form
+class SessionModal(
+    discord.ui.Modal,
+    title="Session Configuration"
+):
+
+    def __init__(self, campaign_id, session=None):
+        super().__init__()
+
+        self.campaign_id = campaign_id
+        self.session = session
+
+        # Session name
+        self.name_input = discord.ui.TextInput(
+            placeholder="Example: Q1",
+            default=session["session_name"] if session else None,
+            required=True,
+            max_length=100
+        )
+
+        # Session start date
+        self.start_input = discord.ui.TextInput(
+            placeholder="YYYY-MM-DD",
+            default=session["session_start"] if session else None,
+            required=True,
+            max_length=10
+        )
+
+        # Session end date
+        self.end_input = discord.ui.TextInput(
+            placeholder="YYYY-MM-DD",
+            default=session["session_end"] if session else None,
+            required=True,
+            max_length=10
+        )
+
+        # Weekly check-in schedule
+        self.checkin_input = discord.ui.TextInput(
+            placeholder="Sunday 05:00",
+            default=(
+                f'{session["checkin_day"]} '
+                f'{session["checkin_time"]}'
+                if session else None
+            ),
+            required=True,
+            max_length=20
+        )
+
+        # Weekly financial goal
+        self.goal_input = discord.ui.TextInput(
+            placeholder="Example: 100.00",
+            default=(
+                f'{Decimal(session["goal_amount"]) / 100:.2f}'
+                if session and session["goal_amount"] is not None
+                else None
+            ),
+            required=True,
+            max_length=20
+        )
+
+        # Add form labels
+        self.add_item(
+            discord.ui.Label(
+                text="Session Name",
+                component=self.name_input
+            )
+        )
+
+        self.add_item(
+            discord.ui.Label(
+                text="Start Date",
+                component=self.start_input
+            )
+        )
+
+        self.add_item(
+            discord.ui.Label(
+                text="End Date",
+                component=self.end_input
+            )
+        )
+
+        self.add_item(
+            discord.ui.Label(
+                text="Weekly Check-in (Central Time)",
+                component=self.checkin_input
+            )
+        )
+
+        self.add_item(
+            discord.ui.Label(
+                text="Weekly Goal ($)",
+                component=self.goal_input
+            )
+        )
+
+    async def on_submit(
+        self,
+        interaction: discord.Interaction
+    ):
+
+        # Verify administrator permissions
+        if not is_admin(interaction):
+            await interaction.response.send_message(
+                "You do not have administrator access.",
+                ephemeral=True
+            )
+            return
+
+        # Retrieve check-in schedule
+        schedule = self.checkin_input.value.strip().split()
+
+        if len(schedule) != 2:
+            await interaction.response.send_message(
+                "Enter a day and time such as Sunday 05:00.",
+                ephemeral=True
+            )
+            return
+
+        checkin_day, checkin_time = schedule
+
+        # Retrieve financial goal
+        goal_text = self.goal_input.value.strip()
+        goal_text = goal_text.removeprefix("$")
+
+        # Validate monetary input
+        if not re.fullmatch(
+            r"[0-9]+(\.[0-9]{1,2})?",
+            goal_text
+        ):
+            await interaction.response.send_message(
+                "Enter a valid financial goal such as 100.00.",
+                ephemeral=True
+            )
+            return
+
+        # Convert dollars to cents
+        goal_amount = int(Decimal(goal_text) * 100)
+
+        if goal_amount <= 0:
+            await interaction.response.send_message(
+                "The weekly goal must be greater than $0.00.",
+                ephemeral=True
+            )
+            return
+
+        # Retrieve session ID when modifying
+        session_id = (
+            self.session["session_id"]
+            if self.session else None
+        )
+
+        # Save session and financial goal
+        try:
+            saved_id = save_session(
+                campaign_id=self.campaign_id,
+                session_name=self.name_input.value,
+                session_start=self.start_input.value,
+                session_end=self.end_input.value,
+                checkin_day=checkin_day,
+                checkin_time=checkin_time,
+                goal_amount=goal_amount,
+                created_by=interaction.user.id,
+                session_id=session_id
+            )
+
+        except ValueError as error:
+            await interaction.response.send_message(
+                str(error),
+                ephemeral=True
+            )
+            return
+
+        message = (
+            "Session updated successfully."
+            if self.session
+            else "Session created successfully."
+        )
+
+        await interaction.response.send_message(
+            f"{message}\n"
+            f"Session ID: {saved_id}\n"
+            f"Weekly Goal: ${Decimal(goal_amount) / 100:,.2f}",
+            ephemeral=True
+        )
+        
+
+# Administrator session management interface
+class SessionManagementView(AdminView):
+
+    def __init__(self, campaign_id):
+        super().__init__(timeout=300)
+
+        self.campaign_id = campaign_id
+
+    # Create session button
+    @discord.ui.button(
+        label="Create Session",
+        style=discord.ButtonStyle.success
+    )
+    async def create_session(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button
+    ):
+
+        await interaction.response.send_modal(
+            SessionModal(self.campaign_id)
+        )
+
+    # View sessions button
+    @discord.ui.button(
+        label="View Sessions",
+        style=discord.ButtonStyle.primary
+    )
+    async def view_sessions(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button
+    ):
+
+        sessions = get_sessions(self.campaign_id)
+
+        if not sessions:
+            await interaction.response.send_message(
+                "No sessions have been created.",
+                ephemeral=True
+            )
+            return
+
+        today = campaign_today()
+
+        embed = discord.Embed(
+            title="Registered Sessions",
+            color=discord.Color.blue()
+        )
+
+        for session in sessions[:15]:
+
+            # Determine session status
+            if today < session["session_start"]:
+                status = "Scheduled"
+
+            elif today <= session["session_end"]:
+                status = "Active"
+
+            else:
+                status = "Completed"
+
+            # Determine configuration lock
+            lock_status = (
+                "Locked"
+                if session["is_locked"] == 1
+                else "Unlocked"
+            )
+
+            # Convert stored cents to dollars
+            goal = (
+                f'${Decimal(session["goal_amount"]) / 100:,.2f}'
+                if session["goal_amount"] is not None
+                else "Not configured"
+            )
+
+            embed.add_field(
+                name=session["session_name"][:100],
+                value=(
+                    f'**Start Date:** {session["session_start"]}\n'
+                    f'**End Date:** {session["session_end"]}\n'
+                    f'**Weekly Goal:** {goal}\n'
+                    f'**Check-in:** {session["checkin_day"]} '
+                    f'{session["checkin_time"]} CT\n'
+                    f'**Status:** {status}\n'
+                    f'**Configuration:** {lock_status}'
+                ),
+                inline=False
+            )
+
+        embed.set_footer(
+            text=(
+                f"Showing {min(len(sessions), 15)} "
+                f"of {len(sessions)} sessions"
+            )
+        )
+
+        await interaction.response.send_message(
+            embed=embed,
+            ephemeral=True
+        )
+
+
+
+
+
 # Main administrator configuration dashboard
 class AdminConfigurationView(AdminView):
 
@@ -692,5 +1111,117 @@ class AdminConfigurationView(AdminView):
         await interaction.response.send_message(
             embed=embed,
             view=CampaignManagementView(timeout=300),
+            ephemeral=True
+        )
+        
+            # Session management button
+    @discord.ui.button(
+        label="Sessions",
+        style=discord.ButtonStyle.primary
+    )
+    async def sessions(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button
+    ):
+
+        today = campaign_today()
+
+        # Retrieve the active campaign
+        campaign = next(
+            (
+                campaign
+                for campaign in get_campaigns()
+                if campaign["start_date"] <= today
+                <= campaign["end_date"]
+            ),
+            None
+        )
+
+        if campaign is None:
+            await interaction.response.send_message(
+                "There is no active campaign.",
+                ephemeral=True
+            )
+            return
+
+        embed = discord.Embed(
+            title="Session Management",
+            description=(
+                f'**Campaign:** {campaign["campaign_name"]}\n\n'
+                "Create or view campaign sessions.\n\n"
+                "Sessions become locked on their start date."
+            ),
+            color=discord.Color.blue()
+        )
+
+        await interaction.response.send_message(
+            embed=embed,
+            view=SessionManagementView(
+                campaign["campaign_id"]
+            ),
+            ephemeral=True
+        )
+        
+    
+# Public campaign announcement controls
+class CampaignAnnouncementView(discord.ui.View):
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    # View participating members
+    @discord.ui.button(
+        label="View Members",
+        emoji="👥",
+        style=discord.ButtonStyle.secondary,
+        custom_id="hustletrack:view_members"
+    )
+    async def view_members(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button
+    ):
+
+        # Retrieve active members
+        members = [
+            member
+            for member in get_members()
+            if member["is_active"] == 1
+        ]
+
+        # Verify members are registered
+        if not members:
+            await interaction.response.send_message(
+                "No active members are registered.",
+                ephemeral=True
+            )
+            return
+
+        # Create member list
+        embed = discord.Embed(
+            title="👥 Campaign Members",
+            description="Currently enrolled participants",
+            color=discord.Color.blue()
+        )
+
+        for member in members[:25]:
+
+            embed.add_field(
+                name=member["display_name"],
+                value="🟢 Enrolled",
+                inline=False
+            )
+
+        # Display participant count
+        embed.set_footer(
+            text=(
+                f"Total Participants: {len(members)} | "
+                f"Showing {min(len(members), 25)}"
+            )
+        )
+
+        await interaction.response.send_message(
+            embed=embed,
             ephemeral=True
         )
