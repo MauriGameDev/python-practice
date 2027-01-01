@@ -3,6 +3,8 @@ import discord
 
 from discord import app_commands
 from dotenv import load_dotenv
+from checkins import register_checkins
+from weekly import start_weekly
 
 from database import (
     get_member,
@@ -47,6 +49,9 @@ class HustleTrack(discord.Client):
 
         # Register persistent announcement controls
         self.add_view(CampaignAnnouncementView())
+        
+         # Start automated weekly check-ins
+        start_weekly(self, GUILD_ID, CHANNEL_ID)
 
         # Synchronize slash commands
         commands = await self.tree.sync(guild=GUILD)
@@ -60,6 +65,9 @@ class HustleTrack(discord.Client):
 
 # Create bot instance
 client = HustleTrack()
+
+# Register weekly earnings submission command
+register_checkins(client, GUILD, CHANNEL_ID)
 
 
 # Connection event

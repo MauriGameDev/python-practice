@@ -2,7 +2,7 @@ import sqlite3
 
 from pathlib import Path
 from contextlib import closing
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 # Database file location
@@ -86,26 +86,31 @@ def initialize_database():
             
             -- Individual weekly earnings (stored in cents)
             CREATE TABLE IF NOT EXISTS earnings (
-                earnings_id INTEGER PRIMARY KEY,
-                member_id TEXT NOT NULL,
-                goal_id INTEGER NOT NULL,
-                week_start TEXT NOT NULL,
-                week_ending TEXT NOT NULL,
-                earnings_amount INTEGER NOT NULL
-                    CHECK (typeof(earnings_amount) = 'integer'
-                        AND earnings_amount >= 0),
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                
-                FOREIGN KEY (member_id)
-                    REFERENCES members(member_id),
-                
-                FOREIGN KEY (goal_id)
-                    REFERENCES goals(goal_id),
-                    
-                CHECK (week_ending >= week_start),
-                
-                UNIQUE (member_id, week_ending)
+            earnings_id INTEGER PRIMARY KEY,
+            member_id TEXT NOT NULL,
+            goal_id INTEGER NOT NULL,
+            week_start TEXT NOT NULL,
+            week_ending TEXT NOT NULL,
+
+            earnings_amount INTEGER NOT NULL
+            CHECK (typeof(earnings_amount) = 'integer'
+            AND earnings_amount >= 0),
+
+            is_late INTEGER NOT NULL DEFAULT 0
+            CHECK (is_late IN (0, 1)),
+
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+            FOREIGN KEY (member_id)
+                REFERENCES members(member_id),
+
+            FOREIGN KEY (goal_id)
+                REFERENCES goals(goal_id),
+
+            CHECK (week_ending >= week_start),
+
+            UNIQUE (member_id, week_ending)
             );
             
             -- Required member objective for a completed check-in
@@ -237,6 +242,37 @@ def initialize_database():
         
         
     print("Database initialized successfully.")
+    
+    
+# Apply database schema updates
+def migrate_database():
+
+    with closing(get_connection()) as connection, connection:
+
+        # Retrieve existing earnings columns
+        columns = connection.execute("""
+            PRAGMA table_info(earnings)
+        """).fetchall()
+
+        column_names = [
+            column[1] for column in columns
+        ]
+
+        # Add late submission tracking
+        if "is_late" not in column_names:
+
+            connection.execute("""
+                ALTER TABLE earnings
+                ADD COLUMN is_late INTEGER NOT NULL DEFAULT 0
+                CHECK (is_late IN (0, 1))
+            """)
+
+            print("Migration completed: is_late added.")
+
+        else:
+            print("Migration skipped: is_late already exists.")
+            
+            
     
 def verify_database():
     with closing(get_connection()) as connection:
@@ -896,9 +932,246 @@ def release_announcement(campaign_id):
                 AND status = 'pending'
 
         """, (campaign_id,))
-    
+ 
+ 
+# Retrieve current date and time in Central Time
+def current_central_time():
 
-# Test database
+    return datetime.now(
+        ZoneInfo("America/Chicago")
+    )   
+    
+# Generate weekly reporting periods for a session
+def generate_reporting_periods(details):
+
+    # Retrieve session dates
+    session_start = date.fromisoformat(
+        details["session_start"]
+    )
+
+    session_end = date.fromisoformat(
+        details["session_end"]
+    )
+
+    # Convert check-in day to weekday number
+    weekdays = {
+        "Monday": 0,
+        "Tuesday": 1,
+        "Wednesday": 2,
+        "Thursday": 3,
+        "Friday": 4,
+        "Saturday": 5,
+        "Sunday": 6
+    }
+
+    checkin_day = weekdays[details["checkin_day"]]
+
+    # Retrieve configured check-in time
+    checkin_time = datetime.strptime(
+        details["checkin_time"],
+        "%H:%M"
+    ).time()
+
+    central = ZoneInfo("America/Chicago")
+
+    periods = []
+
+    week_start = session_start
+
+    # Generate reporting periods
+    while week_start <= session_end:
+
+        # Calculate days until next check-in
+        days_until_checkin = (
+            checkin_day - week_start.weekday()
+        ) % 7
+
+        if days_until_checkin == 0:
+            days_until_checkin = 7
+
+        checkin_date = week_start + timedelta(
+            days=days_until_checkin
+        )
+
+        # Prevent reporting beyond session end
+        week_ending = min(
+            checkin_date - timedelta(days=1),
+            session_end
+        )
+
+        # Open the final partial period the next day
+        if week_ending == session_end:
+            checkin_date = session_end + timedelta(days=1)
+
+        # Determine submission opening time
+        opens_at = datetime.combine(
+            checkin_date,
+            checkin_time,
+            tzinfo=central
+        )
+
+        # Late submissions begin at midnight
+        late_at = datetime.combine(
+            checkin_date + timedelta(days=1),
+            datetime.min.time(),
+            tzinfo=central
+        )
+
+        periods.append({
+            "week_start": week_start.isoformat(),
+            "week_ending": week_ending.isoformat(),
+            "opens_at": opens_at,
+            "late_at": late_at
+        })
+
+        # Advance to the next reporting period
+        week_start = week_ending + timedelta(days=1)
+
+    return periods
+
+# Determine reporting period submission status
+def get_submission_status(
+    period,
+    earnings=None,
+    current_time=None
+):
+
+    if current_time is None:
+        current_time = current_central_time()
+
+    # Check for an existing submission
+    if earnings is not None:
+
+        if earnings["is_late"] == 1:
+            return "Late"
+
+        return "On Time"
+
+    # Check if submission period has opened
+    if current_time < period["opens_at"]:
+        return "Not Open"
+
+    # Check if deadline has passed
+    if current_time >= period["late_at"]:
+        return "Missing"
+
+    return "Pending"
+
+
+# Retrieve member earnings for a specific goal
+def get_member_earnings(member_id, goal_id):
+
+    with closing(get_connection()) as connection:
+
+        connection.row_factory = sqlite3.Row
+
+        earnings = connection.execute("""
+            SELECT
+                earnings_id,
+                member_id,
+                goal_id,
+                week_start,
+                week_ending,
+                earnings_amount,
+                is_late,
+                created_at,
+                updated_at
+
+            FROM earnings
+
+            WHERE member_id = ?
+                AND goal_id = ?
+
+            ORDER BY week_ending DESC
+        """, (
+            str(member_id),
+            goal_id
+        )).fetchall()
+
+        return [dict(record) for record in earnings]
+
+# Retrieve outstanding reporting periods
+def get_available_reporting_periods(member_id):
+
+    # Retrieve member
+    member = get_member(member_id)
+
+    if member is None or member["is_active"] != 1:
+        return []
+
+    # Retrieve active session configuration
+    details = get_active_campaign_details()
+
+    if details is None:
+        return []
+
+    # Generate reporting periods
+    periods = generate_reporting_periods(details)
+
+    # Retrieve existing submissions
+    earnings = get_member_earnings(
+        member_id,
+        details["goal_id"]
+    )
+
+    # Identify previously completed periods
+    completed_weeks = {
+        record["week_ending"]
+        for record in earnings
+    }
+
+    # Convert enrollment timestamp from UTC
+    joined_at = datetime.fromisoformat(
+        member["joined_at"]
+    ).replace(
+        tzinfo=timezone.utc
+    ).astimezone(
+        ZoneInfo("America/Chicago")
+    )
+
+    current_time = current_central_time()
+
+    available_periods = []
+
+    for period in periods:
+
+        week_ending = date.fromisoformat(
+            period["week_ending"]
+        )
+
+        # Exclude periods before enrollment
+        if week_ending < joined_at.date():
+            continue
+
+        # Exclude completed submissions
+        if period["week_ending"] in completed_weeks:
+            continue
+
+        # Exclude future reporting periods
+        if current_time < period["opens_at"]:
+            continue
+
+        # Determine whether submission is late
+        is_late = int(
+            current_time >= period["late_at"]
+        )
+
+        available_periods.append({
+            "goal_id": details["goal_id"],
+            "week_start": period["week_start"],
+            "week_ending": period["week_ending"],
+            "opens_at": period["opens_at"],
+            "late_at": period["late_at"],
+            "is_late": is_late,
+            "goal_amount": details["goal_amount"]
+        })
+
+    # Display most recent reporting period first
+    return available_periods[::-1]
+
+
+# Test and initialize database
 if __name__ == "__main__":
     initialize_database()
+    migrate_database()
     verify_database()
