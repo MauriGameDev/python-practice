@@ -5,6 +5,7 @@ from discord import app_commands
 from dotenv import load_dotenv
 from checkins import register_checkins
 from weekly import start_weekly
+from dashboard import register_dashboard
 
 from database import (
     get_member,
@@ -68,6 +69,9 @@ client = HustleTrack()
 
 # Register weekly earnings submission command
 register_checkins(client, GUILD, CHANNEL_ID)
+
+# Register member dashboard command
+register_dashboard(client, GUILD, CHANNEL_ID)
 
 
 # Connection event
