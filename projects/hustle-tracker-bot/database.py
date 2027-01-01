@@ -2,6 +2,8 @@ import sqlite3
 
 from pathlib import Path
 from contextlib import closing
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 # Database file location
 DB_PATH = Path(__file__).resolve().with_name("hustletrack.db")
@@ -286,6 +288,168 @@ def update_business(member_id, business_name, business_description):
         ))
         
         return result.rowcount > 0
+    
+#Retrieve the current date in Central Time
+def campaign_today():
+    return datetime.now(
+        ZoneInfo("America/Chicago")
+    ).date().isoformat()
+    
+#Create or modify a campaign
+def save_campaign(
+    campaign_name,
+    start_date,
+    end_date,
+    created_by,
+    campaign_id=None
+):
+    
+    campaign_name = campaign_name.strip()
+    start_date = start_date.strip()
+    end_date = end_date.strip()
+    
+    # Validate campaign name
+    if not campaign_name:
+        raise ValueError("Campaign name is required.")
+    
+    # Validate date format
+    try:
+        if (
+            date.fromisoformat(start_date).isoformat() != start_date
+            or date.fromisoformat(end_date).isoformat() != end_date
+        ):
+            raise ValueError
+        
+    except ValueError:
+        raise ValueError(
+            "Enter dates in YYYY-MM-DD format."
+        ) from None
+        
+    #Validate date range
+    if end_date < start_date:
+        raise ValueError(
+            "End date cannot be before start date."
+        )
+    
+    with closing(get_connection()) as connection, connection:
+        
+        connection.execute("BEGIN IMMEDIATE")
+        
+        today = campaign_today()
+        
+        #Verify existing campaign is not locked
+        if campaign_id is not None:
+            
+            existing = connection.execute("""
+               SELECT start_date
+               FROM campaigns
+               WHERE campaign_id = ? 
+            """, (campaign_id,)).fetchone()
+            
+            if existing is None:
+                raise ValueError("Campaign not found.")
+            
+            if existing[0] <= today:
+                raise ValueError(
+                    "Campaign configuration is locked."
+                )
+        
+        #Prevent creating campaigns in the past
+        if start_date < today:
+            raise ValueError(
+                "Start date cannot be in the past."
+            )
+            
+        #Prevent overlapping campaigns
+        overlap = connection.execute("""
+            SELECT 1
+            FROM campaigns
+            WHERE start_date <= ?
+                AND end_date >= ?
+                AND (? IS NULL OR campaign_id <> ?)
+            LIMIT 1
+        """, (
+            end_date,
+            start_date,
+            campaign_id,
+            campaign_id
+        )).fetchone()
+        
+        if overlap:
+            raise ValueError(
+                "Campaign dates overlap an existing campaign."
+            )
+        
+        # Create new campaign
+        if campaign_id is None:
+            
+            result = connection.execute("""
+                INSERT INTO campaigns (
+                    campaign_name,
+                    start_date,
+                    end_date,
+                    created_by
+                )
+                VALUES (?, ?, ?, ?)
+            """, (
+                campaign_name,
+                start_date,
+                end_date,
+                str(created_by)
+            ))
+            
+            return result.lastrowid
+        
+        #Protect existing session date ranges
+        outside = connection.execute("""
+            SELECT 1
+            FROM sessions
+            WHERE campaign_id = ?
+                AND (
+                    session_start < ?
+                    OR session_end > ?
+                )
+            LIMIT 1
+        """, (
+            campaign_id,
+            start_date,
+            end_date
+        )).fetchone()
+        
+        if outside:
+            raise ValueError(
+                "Existing sessions must remain within campaign dates."
+            )
+            
+        #Modify existing campaign
+        connection.execute("""
+           UPDATE campaigns
+           SET campaign_name = ?,
+                start_date = ?,
+                end_date = ?
+            WHERE campaign_id = ?
+                 
+        """, (
+            campaign_name,
+            start_date,
+            end_date,
+            campaign_id
+        ))
+        
+        return campaign_id
+    
+# Retrieve all campaigns
+def get_campaigns():
+    with closing(get_connection()) as connection:
+        connection.row_factory = sqlite3.Row
+        
+        campaigns = connection.execute("""
+            SELECT *
+            FROM campaigns
+            ORDER BY start_date DESC, campaign_id DESC
+        """).fetchall()
+        
+        return [dict(campaign) for campaign in campaigns]
     
 
 # Test database

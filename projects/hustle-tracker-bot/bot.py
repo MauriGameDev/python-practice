@@ -5,10 +5,10 @@ from discord import app_commands
 from dotenv import load_dotenv
 from database import get_member
 
-from ui import(
+from ui import (
     create_checkin_embed,
     CheckinView,
-    MemberManagementView,
+    AdminConfigurationView,
     BusinessProfileModal,
     is_admin
 )
@@ -96,7 +96,9 @@ async def preview(interaction: discord.Interaction):
     description="Configure the HustleTrack campaign.",
     guild=GUILD
 )
-async def create_campaign(interaction: discord.Interaction):
+async def create_campaign(
+    interaction: discord.Interaction
+):
 
     if interaction.channel_id != CHANNEL_ID:
         await interaction.response.send_message(
@@ -113,14 +115,14 @@ async def create_campaign(interaction: discord.Interaction):
         return
 
     embed = discord.Embed(
-        title="Campaign Configuration",
-        description="Manage participating members.",
+        title="HustleTrack | Campaign Configuration",
+        description="Select a configuration option.",
         color=discord.Color.blue()
     )
 
     await interaction.response.send_message(
         embed=embed,
-        view=MemberManagementView(timeout=300),
+        view=AdminConfigurationView(timeout=300),
         ephemeral=True
     )
 
