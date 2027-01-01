@@ -85,8 +85,17 @@ async def publish_if_due(channel):
     if not await asyncio.to_thread(record, identity, "claim"):
         return
     try:
-        message = await channel.send(embed=embed, view=view,
-                                     allowed_mentions=discord.AllowedMentions.none())
+        message = await channel.send(
+            content="@everyone",
+            embed=embed,
+            view=view,
+            allowed_mentions=discord.AllowedMentions(
+                everyone=True,
+                users=False,
+                roles=False,
+                replied_user=False
+            )
+        )
     except (discord.Forbidden, discord.NotFound):
         await asyncio.to_thread(record, identity, "release")
         raise
